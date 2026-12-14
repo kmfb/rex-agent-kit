@@ -1,2 +1,3 @@
--- Rex configuration entrypoint (personal rex-agent-kit)
+-- Rex configuration entrypoint (rex-agent-kit)
 require("resume")
+require("agent-kit")

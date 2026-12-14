@@ -13,7 +13,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Run rex-watch unit tests
-        run: python3 tests/rex-watch.test.py
-      - name: Run rex-dispatch unit tests
-        run: python3 tests/rex-dispatch.test.py
+      - name: Install Lua 5.1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.1
+      - name: Run pure Lua core tests
+        run: lua5.1 tests/core.test.lua
+      - name: Run Python hook tests
+        run: python3 tests/hooks.test.py

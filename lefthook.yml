@@ -5,7 +5,7 @@ pre-commit:
       run: git diff --cached --check
     gitleaks:
       run: gitleaks git --staged --no-banner --redact
-    tests-watch:
-      run: python3 tests/rex-watch.test.py
-    tests-dispatch:
-      run: python3 tests/rex-dispatch.test.py
+    tests-core:
+      run: rex do tests/core.test.lua
+    tests-hooks:
+      run: python3 tests/hooks.test.py

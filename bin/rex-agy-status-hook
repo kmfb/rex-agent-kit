@@ -7,9 +7,13 @@ import os
 import re
 import subprocess
 import sys
-from typing import Optional
+from typing import List, Optional, Tuple
 
 WS_RE = re.compile(r"\s+")
+WATCH_ERR = ("ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED")
+WORKING_WAIT_MSG = "Waiting for swarm / background tasks"
+
+StatusTuple = Tuple[str, Optional[str], Optional[str], Optional[str]]
 
 
 def sanitize_msg(text: str, max_len: int = 80) -> str:
@@ -29,15 +33,8 @@ def sanitize_msg(text: str, max_len: int = 80) -> str:
     return collapsed
 
 
-WATCH_ERR = ("ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED")
-WORKING_WAIT_MSG = "Waiting for swarm / background tasks"
-
-
 def classify_stop(payload: dict):
-    """Classify a Stop payload into (state, msg) or None for ignored intermediate stops.
-
-    SSOT shared by compute_status (OSC 7501) and compute_watch_event (rex-watch).
-    """
+    """Classify a Stop payload into (state, msg) or None for ignored intermediate stops."""
     reason = str(payload.get("terminationReason") or "")
     err = str(payload.get("error") or "")
     if reason == "USER_CANCELED":
@@ -51,41 +48,59 @@ def classify_stop(payload: dict):
     return None
 
 
-def compute_status(payload: dict, event_override: Optional[str] = None):
-    """Map agy hook payload to (state, kind, msg) or None when no status change should be emitted."""
+def compute_status_sequences(payload: dict, event_override: Optional[str] = None) -> List[StatusTuple]:
+    """Map agy hook payload to a list of (state, kind, msg, record_id) OSC 7501 reports."""
     event = event_override or payload.get("hookEventName") or ""
 
     if event == "PreInvocation":
         if payload.get("invocationNum", 0) != 0:
-            return None
+            return []
         msg = sanitize_msg(payload.get("lastUserInput") or "", 80)
-        return ("working", None, msg or None)
+        return [
+            ("working", None, msg or None, None),
+            ("clear", None, None, "drain"),
+        ]
 
     if event == "PreToolUse":
         tool_name = ((payload.get("toolCall") or {}).get("name")) or ""
         if tool_name == "ask_question":
-            return ("blocked", "question", "Waiting for user answer")
-        return None
+            return [("blocked", "question", "Waiting for user answer", None)]
+        return []
 
     if event == "PostToolUse":
         tool_name = ((payload.get("toolCall") or {}).get("name")) or ""
         if tool_name == "ask_question":
-            return ("working", None, None)
-        return None
+            return [("working", None, None, None)]
+        return []
 
     if event == "Stop":
         stop = classify_stop(payload)
         if not stop:
-            return None
+            return []
         state, msg = stop
-        return (state, None, None if state == "done" else msg)
+        if state == "working":
+            return [
+                ("working", None, WORKING_WAIT_MSG, None),
+                ("working", None, "awaiting-subagents", "drain"),
+            ]
+        return [
+            (state, None, msg, None),
+            ("clear", None, None, "drain"),
+        ]
 
-    return None
+    return []
 
 
-def format_osc7501(state: str, kind: Optional[str] = None, msg: Optional[str] = None) -> bytes:
+def format_osc7501(
+    state: str,
+    kind: Optional[str] = None,
+    msg: Optional[str] = None,
+    record_id: Optional[str] = None,
+) -> bytes:
     """Encode a valid OSC 7501 sequence for Rex."""
     fields = [f"state={state}", "app=agy"]
+    if record_id:
+        fields.append(f"id={record_id}")
     if state == "blocked" and kind in ("permission", "question", "auth"):
         fields.append(f"kind={kind}")
     if msg:
@@ -128,28 +143,7 @@ def find_agy_tty() -> Optional[str]:
     return None
 
 
-def compute_watch_event(payload: dict):
-    ev = payload.get("hookEventName") or ""
-    if ev == "PreToolUse" and ((payload.get("toolCall") or {}).get("name")) == "ask_question":
-        return ("blocked", "Waiting for user answer")
-    if ev != "Stop" or payload.get("fullyIdle") is False:
-        return None
-    stop = classify_stop(payload)
-    if not stop:
-        return None
-    state, msg = stop
-    if state in ("error", "done"):
-        return (state, msg or "")
-    return None
-
-def maybe_notify_watch(payload: dict) -> None:
-    block, sdir = os.environ.get("REX_BLOCK") or "", os.path.expanduser(os.environ.get("REX_WATCH_STATE_DIR") or "~/.local/state/rex")
-    wev = compute_watch_event(payload) if block and os.path.exists(os.path.join(sdir, "radar-watch.json")) else None
-    if wev:
-        wbin = os.environ.get("REX_WATCH_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "rex-watch")
-        subprocess.Popen([wbin, "notify", "--block", block, "--state", wev[0]] + (["--msg", wev[1]] if wev[1] else []), start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
 def main() -> None:
-    payload = None
     try:
         in_rex = (
             bool(os.environ.get("REX_BLOCK"))
@@ -166,8 +160,8 @@ def main() -> None:
         if not isinstance(payload, dict):
             return
 
-        status = compute_status(payload)
-        if not status:
+        sequences = compute_status_sequences(payload)
+        if not sequences:
             return
 
         tty = find_agy_tty()
@@ -177,19 +171,15 @@ def main() -> None:
         if not os.path.exists(tty_path):
             return
 
-        seq = format_osc7501(*status)
+        wire = b"".join(format_osc7501(*item) for item in sequences)
         fd = os.open(tty_path, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
         try:
-            os.write(fd, seq)
+            os.write(fd, wire)
         finally:
             os.close(fd)
     except Exception:
         pass
     finally:
-        try:
-            if isinstance(payload, dict): maybe_notify_watch(payload)
-        except Exception:
-            pass
         sys.stdout.write("{}\n")
         sys.stdout.flush()
 
