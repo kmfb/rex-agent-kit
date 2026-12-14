@@ -19,28 +19,56 @@ if not target_arg or target_arg == "" then
   error("target block is required (pass target=<block_id>)", 0)
 end
 
+local function resolve_block_id(query, seen)
+  if type(query) ~= "string" or query == "" then
+    return nil
+  end
+  if seen[query] then
+    return query
+  end
+  for bid, blk in pairs(seen) do
+    local win_label = blk._window_label
+    if bid:sub(-#query) == query or blk.label == query or win_label == query then
+      return bid
+    end
+  end
+  return nil
+end
+
+local initial_view = rex.session.view{}
+local initial_seen = {}
+for _, win in ipairs((initial_view and initial_view.windows) or {}) do
+  for _, layer in ipairs(win.layers or {}) do
+    for _, blk in ipairs(layer.blocks or {}) do
+      if blk.block_id then
+        blk._window_label = win.label
+        initial_seen[blk.block_id] = blk
+      end
+    end
+  end
+end
+
 local only_set = nil
 if type(rex.args.only) == "string" and rex.args.only ~= "" then
   only_set = {}
   for item in rex.args.only:gmatch("[^,]+") do
     local trimmed = item:match("^%s*(.-)%s*$")
     if trimmed ~= "" then
-      local resolved, err = rex.block(trimmed)
+      local resolved = resolve_block_id(trimmed, initial_seen)
       if resolved then
-        only_set[resolved:id()] = true
+        only_set[resolved] = true
       elseif trimmed:find("^block:") then
         only_set[trimmed] = true
       else
-        rex.log("watch: could not resolve only target '" .. trimmed .. "': " .. tostring(err))
+        rex.log("watch: could not resolve only target '" .. trimmed .. "'")
       end
     end
   end
 end
 
-local target_handle, target_err = rex.block(target_arg)
-local target_id = target_handle and target_handle:id() or target_arg
-if not target_handle and not tostring(target_id):find("^block:") then
-  error("target block not found: " .. tostring(target_err or target_arg), 0)
+local target_id = resolve_block_id(target_arg, initial_seen) or target_arg
+if not tostring(target_id):find("^block:") then
+  error("target block not found: " .. tostring(target_arg), 0)
 end
 
 local mode = rex.args.mode or "safe"
