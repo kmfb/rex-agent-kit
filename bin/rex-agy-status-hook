@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Antigravity CLI (agy) lifecycle hook: emit OSC 7501 Program Status to Rex terminal."""
+
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+from typing import Optional
+
+WS_RE = re.compile(r"\s+")
+
+
+def sanitize_msg(text: str, max_len: int = 80) -> str:
+    """Strip control characters, collapse whitespace, and cap length for single-line OSC 7501 msg."""
+    if not isinstance(text, str) or not text:
+        return ""
+    cleaned_chars = []
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F):
+            cleaned_chars.append(" ")
+        else:
+            cleaned_chars.append(ch)
+    collapsed = WS_RE.sub(" ", "".join(cleaned_chars)).strip()
+    if len(collapsed) > max_len:
+        collapsed = collapsed[: max_len - 3] + "..."
+    return collapsed
+
+
+WATCH_ERR = ("ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED")
+WORKING_WAIT_MSG = "Waiting for swarm / background tasks"
+
+
+def classify_stop(payload: dict):
+    """Classify a Stop payload into (state, msg) or None for ignored intermediate stops.
+
+    SSOT shared by compute_status (OSC 7501) and compute_watch_event (rex-watch).
+    """
+    reason = str(payload.get("terminationReason") or "")
+    err = str(payload.get("error") or "")
+    if reason == "USER_CANCELED":
+        return ("idle", None)
+    if err or reason in WATCH_ERR:
+        return ("error", sanitize_msg(err or reason, 80) or None)
+    if payload.get("fullyIdle") is False or reason == "TERMINAL_CUSTOM_HOOK":
+        return ("working", WORKING_WAIT_MSG)
+    if reason == "NO_TOOL_CALL":
+        return ("done", sanitize_msg(reason, 80))
+    return None
+
+
+def compute_status(payload: dict, event_override: Optional[str] = None):
+    """Map agy hook payload to (state, kind, msg) or None when no status change should be emitted."""
+    event = event_override or payload.get("hookEventName") or ""
+
+    if event == "PreInvocation":
+        if payload.get("invocationNum", 0) != 0:
+            return None
+        msg = sanitize_msg(payload.get("lastUserInput") or "", 80)
+        return ("working", None, msg or None)
+
+    if event == "PreToolUse":
+        tool_name = ((payload.get("toolCall") or {}).get("name")) or ""
+        if tool_name == "ask_question":
+            return ("blocked", "question", "Waiting for user answer")
+        return None
+
+    if event == "PostToolUse":
+        tool_name = ((payload.get("toolCall") or {}).get("name")) or ""
+        if tool_name == "ask_question":
+            return ("working", None, None)
+        return None
+
+    if event == "Stop":
+        stop = classify_stop(payload)
+        if not stop:
+            return None
+        state, msg = stop
+        return (state, None, None if state == "done" else msg)
+
+    return None
+
+
+def format_osc7501(state: str, kind: Optional[str] = None, msg: Optional[str] = None) -> bytes:
+    """Encode a valid OSC 7501 sequence for Rex."""
+    fields = [f"state={state}", "app=agy"]
+    if state == "blocked" and kind in ("permission", "question", "auth"):
+        fields.append(f"kind={kind}")
+    if msg:
+        clean = sanitize_msg(msg, 80)
+        if clean:
+            b64 = base64.b64encode(clean.encode("utf-8")).decode("ascii")
+            fields.append(f"msg={b64}")
+    body = ":".join(fields)
+    return f"\x1b]7501;{body}\x1b\\".encode("ascii")
+
+
+def find_agy_tty() -> Optional[str]:
+    """Walk parent process chain to locate the controlling tty of agy."""
+    pid = os.getppid()
+    for _ in range(15):
+        if pid <= 1:
+            break
+        res = subprocess.run(
+            ["/bin/ps", "-o", "ppid=,tty=,comm=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1,
+            check=False,
+        )
+        line = (res.stdout or "").strip()
+        if not line:
+            break
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            break
+        try:
+            ppid = int(parts[0])
+        except ValueError:
+            break
+        tty = parts[1].strip()
+        comm = parts[2].strip()
+        if os.path.basename(comm) == "agy":
+            return tty
+        pid = ppid
+    return None
+
+
+def compute_watch_event(payload: dict):
+    ev = payload.get("hookEventName") or ""
+    if ev == "PreToolUse" and ((payload.get("toolCall") or {}).get("name")) == "ask_question":
+        return ("blocked", "Waiting for user answer")
+    if ev != "Stop" or payload.get("fullyIdle") is False:
+        return None
+    stop = classify_stop(payload)
+    if not stop:
+        return None
+    state, msg = stop
+    if state in ("error", "done"):
+        return (state, msg or "")
+    return None
+
+def maybe_notify_watch(payload: dict) -> None:
+    block, sdir = os.environ.get("REX_BLOCK") or "", os.path.expanduser(os.environ.get("REX_WATCH_STATE_DIR") or "~/.local/state/rex")
+    wev = compute_watch_event(payload) if block and os.path.exists(os.path.join(sdir, "radar-watch.json")) else None
+    if wev:
+        wbin = os.environ.get("REX_WATCH_BIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "rex-watch")
+        subprocess.Popen([wbin, "notify", "--block", block, "--state", wev[0]] + (["--msg", wev[1]] if wev[1] else []), start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+def main() -> None:
+    payload = None
+    try:
+        in_rex = (
+            bool(os.environ.get("REX_BLOCK"))
+            or os.environ.get("TERM_PROGRAM") == "rex"
+            or bool(os.environ.get("OSC7577_TOKEN"))
+        )
+        if not in_rex:
+            return
+
+        raw = sys.stdin.read()
+        if not raw.strip():
+            return
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            return
+
+        status = compute_status(payload)
+        if not status:
+            return
+
+        tty = find_agy_tty()
+        if not tty or tty in ("?", "??"):
+            return
+        tty_path = tty if tty.startswith("/dev/") else f"/dev/{tty}"
+        if not os.path.exists(tty_path):
+            return
+
+        seq = format_osc7501(*status)
+        fd = os.open(tty_path, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            os.write(fd, seq)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+    finally:
+        try:
+            if isinstance(payload, dict): maybe_notify_watch(payload)
+        except Exception:
+            pass
+        sys.stdout.write("{}\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

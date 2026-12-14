@@ -1,0 +1,11 @@
+pre-commit:
+  parallel: true
+  commands:
+    whitespace:
+      run: git diff --cached --check
+    gitleaks:
+      run: gitleaks git --staged --no-banner --redact
+    tests-watch:
+      run: python3 tests/rex-watch.test.py
+    tests-dispatch:
+      run: python3 tests/rex-dispatch.test.py

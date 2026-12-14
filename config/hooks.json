@@ -1,0 +1,51 @@
+{
+  "rex-resume": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/rex-agy-resume-hook",
+        "timeout": 5
+      }
+    ]
+  },
+  "rex-status": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/rex-agy-status-hook",
+        "timeout": 3
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/rex-agy-status-hook",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/rex-agy-status-hook",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/rex-agy-status-hook",
+        "timeout": 3
+      }
+    ]
+  }
+}

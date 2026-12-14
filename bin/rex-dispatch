@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Safe single-line cross-tab Rex dispatcher with mode/reason/newline/watch/capture gates."""
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SWARM_PREFIX_RE = re.compile(r"^/swarm(?:\s|$)")
+SWARM_WIP_REMINDER = "(verify git status --porcelain is clean before /swarm; make a wip: checkpoint commit if dirty)"
+DIVIDER_RE = re.compile(r"^\s*[─━═\-]{10,}\s*$")
+PROMPT_LINE_RE = re.compile(r"^\s*[>❯›]\s*(.*)$")
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="rex-dispatch",
+        description="Dispatch single-line prompts across Rex tabs with safety gates.",
+    )
+    p.add_argument("--block", required=True, help="Target Rex block ID")
+    p.add_argument(
+        "--mode",
+        choices=("single", "swarm"),
+        required=True,
+        help="Execution mode gate (required, no default)",
+    )
+    p.add_argument(
+        "--reason",
+        default=None,
+        help="Justification (>=6 non-whitespace chars required for --mode single)",
+    )
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--brief", type=str, help="Single-line prompt text")
+    src.add_argument("--brief-file", type=str, help="File containing a single-line prompt")
+    src.add_argument("--stdin", action="store_true", help="Read single-line prompt from stdin")
+    p.add_argument("--settle-sec", type=float, default=3.0, help="Delay before pressing enter (default: 3.0)")
+    p.add_argument(
+        "--watch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-register target block with armed rex-watch (default: --watch)",
+    )
+    p.add_argument("--verify-sec", type=float, default=3.0, help="Delay before capture check (default: 3.0)")
+    p.add_argument("--dry-run", action="store_true", help="Print JSON dispatch plan without calling rex")
+    return p.parse_args(argv)
+
+
+def load_brief(args: argparse.Namespace) -> Tuple[Optional[str], Optional[str]]:
+    if args.brief is not None:
+        raw = args.brief
+    elif args.brief_file is not None:
+        try:
+            with open(args.brief_file, "r", encoding="utf-8", newline="") as f:
+                raw = f.read()
+        except OSError as exc:
+            return None, f"rex-dispatch: failed to read --brief-file {args.brief_file}: {exc}"
+        if raw.endswith("\n"):
+            raw = raw[:-1]
+    else:
+        buf = getattr(sys.stdin, "buffer", None)
+        raw = buf.read().decode("utf-8") if buf is not None else sys.stdin.read()
+        if raw.endswith("\n"):
+            raw = raw[:-1]
+
+    if "\n" in raw or "\r" in raw:
+        return None, "rex-dispatch: brief must be a single line with no newline or carriage return"
+
+    brief = raw.strip()
+    if not brief:
+        return None, "rex-dispatch: brief must not be empty"
+    return brief, None
+
+
+def build_payload(mode: str, brief: str) -> Tuple[str, bool, bool]:
+    if mode == "single":
+        return brief, False, False
+
+    payload = brief
+    prefix_added = False
+    reminder_added = False
+    if not SWARM_PREFIX_RE.match(payload):
+        payload = f"/swarm {payload}"
+        prefix_added = True
+
+    lower = payload.lower()
+    if "wip:" not in lower and "git status --porcelain" not in lower:
+        payload = f"{payload} {SWARM_WIP_REMINDER}"
+        reminder_added = True
+
+    return payload, prefix_added, reminder_added
+
+
+def resolve_watch_bin() -> str:
+    found = shutil.which("rex-watch")
+    if found:
+        return found
+    sibling = Path(__file__).resolve().with_name("rex-watch")
+    if sibling.is_file() and os.access(str(sibling), os.X_OK):
+        return str(sibling)
+    return "rex-watch"
+
+
+def _matches_payload(inner: str, snippet: str, compact_snippet: str) -> bool:
+    if not inner:
+        return False
+    if "[Pasted text" in inner:
+        return True
+    if snippet and snippet in inner:
+        return True
+    if compact_snippet and compact_snippet in re.sub(r"\s+", "", inner):
+        return True
+    return False
+
+
+def is_stuck_in_input_bar(tail: List[str], payload: str) -> bool:
+    snippet = payload.strip()[:24].strip()
+    compact_snippet = re.sub(r"\s+", "", snippet)[:16]
+    div_idxs = [i for i, line in enumerate(tail) if DIVIDER_RE.match(line)]
+
+    if len(div_idxs) >= 2:
+        box_lines = [ln.strip() for ln in tail[div_idxs[-2] + 1 : div_idxs[-1]] if ln.strip()]
+        if not box_lines:
+            return False
+        joined = " ".join(box_lines)
+        m = PROMPT_LINE_RE.match(joined)
+        inner = (m.group(1) if m else joined).strip()
+        return _matches_payload(inner, snippet, compact_snippet)
+
+    for line in tail[-3:]:
+        m = PROMPT_LINE_RE.match(line)
+        if m and _matches_payload(m.group(1).strip(), snippet, compact_snippet):
+            return True
+    return False
+
+
+def build_plan(
+    block: str,
+    mode: str,
+    reason: Optional[str],
+    payload: str,
+    prefix_added: bool,
+    reminder_added: bool,
+    settle_sec: float,
+    watch: bool,
+    verify_sec: float,
+) -> Dict[str, Any]:
+    steps: List[str] = [f"rex send -b {block} <payload>"]
+    if settle_sec > 0:
+        steps.append(f"sleep {settle_sec:g}s")
+    steps.append(f"rex send-key -b {block} enter")
+    if watch:
+        steps.append(f"if rex-watch status is armed: rex-watch add {block}")
+    if verify_sec > 0:
+        steps.append(f"sleep {verify_sec:g}s && rex capture -b {block} (tail -n 12)")
+
+    return {
+        "dry_run": True,
+        "block": block,
+        "mode": mode,
+        "reason": reason,
+        "payload": payload,
+        "prefix_added": prefix_added,
+        "reminder_added": reminder_added,
+        "settle_sec": settle_sec,
+        "watch": watch,
+        "verify_sec": verify_sec,
+        "steps": steps,
+    }
+
+
+def _run_cmd(cmd: List[str], timeout: float) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    block = args.block.strip()
+    if not block:
+        print("rex-dispatch: --block must not be empty", file=sys.stderr)
+        return 2
+
+    if not math.isfinite(args.settle_sec) or args.settle_sec < 0:
+        print("rex-dispatch: --settle-sec must be >= 0", file=sys.stderr)
+        return 2
+    if not math.isfinite(args.verify_sec) or args.verify_sec < 0:
+        print("rex-dispatch: --verify-sec must be >= 0", file=sys.stderr)
+        return 2
+
+    raw_reason = (args.reason or "").strip()
+    if args.mode == "single":
+        non_ws_reason = re.sub(r"\s+", "", raw_reason)
+        if len(non_ws_reason) < 6:
+            print(
+                "rex-dispatch: --mode single requires --reason with at least 6 non-whitespace characters",
+                file=sys.stderr,
+            )
+            return 2
+        reason: Optional[str] = raw_reason
+    else:
+        reason = raw_reason or None
+
+    brief, err = load_brief(args)
+    if err is not None or brief is None:
+        print(err or "rex-dispatch: invalid brief", file=sys.stderr)
+        return 2
+
+    payload, prefix_added, reminder_added = build_payload(args.mode, brief)
+
+    if args.dry_run:
+        plan = build_plan(
+            block=block,
+            mode=args.mode,
+            reason=reason,
+            payload=payload,
+            prefix_added=prefix_added,
+            reminder_added=reminder_added,
+            settle_sec=args.settle_sec,
+            watch=args.watch,
+            verify_sec=args.verify_sec,
+        )
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return 0
+
+    rex_bin = "rex"
+    r_send = _run_cmd([rex_bin, "send", "-b", block, payload], timeout=15)
+    if r_send.returncode != 0:
+        detail = (r_send.stderr or r_send.stdout).strip()
+        print(f"rex-dispatch: rex send failed (rc={r_send.returncode}): {detail}", file=sys.stderr)
+        return r_send.returncode
+
+    if args.settle_sec > 0:
+        time.sleep(args.settle_sec)
+
+    r_key = _run_cmd([rex_bin, "send-key", "-b", block, "enter"], timeout=15)
+    if r_key.returncode != 0:
+        detail = (r_key.stderr or r_key.stdout).strip()
+        print(f"rex-dispatch: rex send-key failed (rc={r_key.returncode}): {detail}", file=sys.stderr)
+        return r_key.returncode
+
+    if args.watch:
+        watch_bin = resolve_watch_bin()
+        try:
+            r_status = _run_cmd([watch_bin, "status"], timeout=10)
+        except OSError as exc:
+            print(f"[rex-dispatch] WARNING: rex-watch status unavailable: {exc}", file=sys.stderr)
+            r_status = None
+        if r_status is not None and r_status.returncode == 0:
+            try:
+                st = json.loads(r_status.stdout)
+            except Exception:
+                st = None
+            if isinstance(st, dict) and st.get("armed") is True:
+                r_add = _run_cmd([watch_bin, "add", block], timeout=10)
+                if r_add.returncode != 0:
+                    detail = (r_add.stderr or r_add.stdout).strip()
+                    print(f"[rex-dispatch] WARNING: rex-watch add failed (rc={r_add.returncode}): {detail}", file=sys.stderr)
+
+    if args.verify_sec > 0:
+        time.sleep(args.verify_sec)
+        r_cap = _run_cmd([rex_bin, "capture", "-b", block], timeout=15)
+        if r_cap.returncode != 0:
+            detail = (r_cap.stderr or r_cap.stdout).strip()
+            print(f"rex-dispatch: rex capture failed (rc={r_cap.returncode}): {detail}", file=sys.stderr)
+            return r_cap.returncode
+        lines = r_cap.stdout.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        tail = lines[-12:]
+        if tail:
+            print("\n".join(tail))
+        if is_stuck_in_input_bar(tail, payload):
+            print(
+                f"[rex-dispatch] WARNING: payload may still be stuck in input bar of {block}; "
+                f"retry with: rex send-key -b {block} enter",
+                file=sys.stderr,
+            )
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
