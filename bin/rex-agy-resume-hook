@@ -23,6 +23,12 @@ def has_control_chars(text: str) -> bool:
     return False
 
 
+def is_agy_proc(comm: str) -> bool:
+    """Match both `agy` and versioned `agy.<ver>` process names."""
+    base = os.path.basename(comm)
+    return base == "agy" or base.startswith("agy.")
+
+
 def find_agy_process():
     pid = os.getppid()
     for _ in range(15):
@@ -47,7 +53,7 @@ def find_agy_process():
             break
         tty = parts[1].strip()
         comm = parts[2].strip()
-        if os.path.basename(comm) == "agy":
+        if is_agy_proc(comm):
             return pid, tty
         pid = ppid
     return None, None

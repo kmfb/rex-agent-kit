@@ -1,11 +1,11 @@
 ---
 name: rex-swarm-ops
-description: Enforce multi-tab Rex slot boundaries, single-agent vs in-tab /swarm thresholds, gated Rex agent_dispatch actions, and Rex-native watch.lua event supervision. Use when coordinating Rex tabs, deciding whether to launch /swarm, dispatching tasks, or running agent_status.
+description: Enforce multi-tab Rex slot boundaries, single-agent vs in-tab /swarm thresholds, gated Rex agent_dispatch actions, and Rex-native watch.lua event supervision. Use when coordinating Rex tabs, deciding whether to launch /swarm, dispatching tasks, or running agent_status / rex-watch.
 ---
 
 # Rex + `/swarm` Operational Rules
 
-Lightweight engineering rules for multi-tab Agent orchestration using Rex-native primitives (`rex do agent_dispatch`, `rex do agent_status`, `rex do watch.lua`, OSC 7501/7577, and `agy /swarm`).
+Lightweight engineering rules for multi-tab Agent orchestration using Rex-native primitives (`rex do agent_dispatch`, `rex do agent_status`, `rex-watch` / `rex do watch.lua`, OSC 7501/7577, and `agy /swarm`).
 
 ## 1. Rex Slot Boundaries
 
@@ -36,9 +36,10 @@ Lightweight engineering rules for multi-tab Agent orchestration using Rex-native
 
 ## 3. Cross-Tab Dispatch (`rex do agent_dispatch`)
 
-- Dispatch tasks via Rex's `init.lua` action instead of raw `rex send` so single-line normalization, `--mode` gate (`mode=single reason="..."` vs `mode=swarm`), busy-tab rejection, and optional `watch.lua` startup are enforced natively:
+- Dispatch tasks via Rex's `init.lua` action instead of raw `rex send` so single-line validation, `mode` gate (`mode=single reason="..."` vs `mode=swarm` auto-prepending `/swarm ` + WIP/kill reminders), busy-tab rejection, settle delay, and `stuck_warning` post-submit inspection are enforced natively:
   ```sh
-  rex do agent_dispatch label=feat:auth mode=swarm ensure_watch=true cwd="$PWD" prompt="..." --json
+  rex do agent_dispatch label=feat:auth mode=swarm ensure_watch=true cwd="$PWD" prompt="Implement auth module with unit tests" --json
+  rex do agent_dispatch block="$worker_block" mode=single reason="Run scoped lint" prompt="Run lint check" dry_run=true --json
   ```
 - Inspect live session state via:
   ```sh
@@ -46,16 +47,19 @@ Lightweight engineering rules for multi-tab Agent orchestration using Rex-native
   ```
 - Never interrupt a tab mid-turn without checking `agent_status` and `rex capture -b <id> --trim | tail -n 20`.
 
-## 4. Rex-Native Event Autopilot (`watch.lua`)
+## 4. Rex-Native Event Autopilot (`watch.lua` + `rex-watch`)
 
-- **Zero state files, zero daemons**: `rex-agy-status-hook` writes OSC 7501 (`state=...`, plus `id=drain` when `fullyIdle=false`), `rex-agy-resume-hook` writes OSC 7577 (`conversationId`). Rex Server holds the single source of truth.
-- **3-layer anti-lost-wakeup + busy queueing**:
-  1. **Edge (`<1s`)**: `rex.on("terminal.program_status_changed")` emits `[WATCH-EVENT]`; queues while coordinator `target` is `working` and flushes FIFO when `target` becomes `idle`/`done`.
-  2. **On-Demand Drain (`5s`)**: When `id=drain` arrives on an `agy` tab, `rex.after(5, ...)` polls `ConversationService` in-memory (`ANTIGRAVITY_CSRF_TOKEN` never touches disk); stops silently on `RUN_STATE_RUNNING`, emits `DRAIN_IDLE` once all children finish.
-  3. **Level Reconcile (`120s`)**: `rex.every(120, ...)` scans `rex.session.view{}` to recover any missed transition.
-- **Run manually**: `rex do ~/.config/rex/watch.lua -s "$REX_BLOCK" target="$REX_BLOCK" mode=safe max_turns=20 --for 8h`
-- **Hard-Stop Rules (stop watch and wait for human)**:
+- **Zero state files, zero LS polling**: `rex-agy-status-hook` writes OSC 7501 (`state=...`, or child `id=drain` when `fullyIdle=false`), `rex-agy-resume-hook` writes OSC 7577 (`conversationId`). Each `agy` tab runs its own isolated Language Server, so `watch.lua` never polls peer LS ports across tabs—Rex Server OSC 7501 is the single source of truth.
+- **3-layer reliability + serialized FIFO delivery**:
+  1. **Edge (`<1s`)**: `rex.on("terminal.program_status_changed")` emits `[WATCH-EVENT]`; queues while coordinator `target` is `working`, flushes FIFO via strictly serialized `new_delivery_queue` (`write` -> `0.35s` -> `\r`) when `target` becomes `idle`/`done` or emits `program_status_removed`.
+  2. **Level Reconcile (`120s`)**: `rex.every(120, ...)` audits `rex.session.view{}` to recover missed terminal OSC 7501 edges (ignoring tabs with active `id=drain`).
+  3. **15m Stall Probe (`[WATCH-STALL]`)**: hashes the last 20 terminal lines via `format` + `blob_read`; if a `working`/`drain` tab's screen stays unchanged for `>= 900s`, emits a one-shot `[WATCH-STALL]` alert instead of guessing `done`.
+- **Single-instance CLI wrapper**:
+  - `rex-watch arm --coordinator "$REX_BLOCK" --mode safe --max-turns 20 --ttl 8h`
+  - `rex-watch status`
+  - `rex-watch disarm`
+- **Hard-Stop Rules (disarm and wait for human)**:
   1. Production releases, tags, app store submissions, or production DB schema changes;
   2. Shared infrastructure, destructive deletions, or SOPS/secret vault edits;
-  3. 2 consecutive identical failures in the same tab, or `state=budget_exhausted`;
+  3. 2 consecutive identical failures in the same tab, `[WATCH-STALL]` showing a genuine hang, or `state=budget_exhausted`;
   4. Any `state=blocked` (`ask_question`) requiring human product, security, or credential judgment.

@@ -10,21 +10,19 @@ mkdir -p \
   "$HOME/.gemini/antigravity-cli/skills" \
   "$HOME/.agents/skills"
 
-for bin_file in rex-agy-status-hook rex-agy-resume-hook; do
+for bin_file in rex-watch rex-agy-status-hook rex-agy-resume-hook; do
   chmod +x "$REPO_ROOT/bin/$bin_file"
   ln -sfn "$REPO_ROOT/bin/$bin_file" "$HOME/.local/bin/$bin_file"
 done
 
-# Clean up v1 symlinks if they still point into this repository.
-for old_bin in rex-watch rex-dispatch; do
-  target="$HOME/.local/bin/$old_bin"
-  if [ -L "$target" ]; then
-    resolved="$(readlink "$target" || true)"
-    if [[ "$resolved" == "$REPO_ROOT/"* ]]; then
-      rm -f "$target"
-    fi
+# Clean up stale v1 symlink if it still points into this repository.
+target="$HOME/.local/bin/rex-dispatch"
+if [ -L "$target" ]; then
+  resolved="$(readlink "$target" || true)"
+  if [[ "$resolved" == "$REPO_ROOT/"* ]]; then
+    rm -f "$target"
   fi
-done
+fi
 
 ln -sfn "$REPO_ROOT/rex/init.lua" "$HOME/.config/rex/init.lua"
 ln -sfn "$REPO_ROOT/rex/resume.lua" "$HOME/.config/rex/resume.lua"
@@ -43,4 +41,4 @@ fi
 ln -sfn "$REPO_ROOT/skills/rex-swarm-ops" "$HOME/.gemini/antigravity-cli/skills/rex-swarm-ops"
 ln -sfn "$REPO_ROOT/skills/rex-swarm-ops" "$HOME/.agents/skills/rex-swarm-ops"
 
-echo "Installed rex-agent-kit (v2 Rex-native) from $REPO_ROOT"
+echo "Installed rex-agent-kit (v2.1 Rex-native) from $REPO_ROOT"

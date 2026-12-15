@@ -79,10 +79,10 @@ def compute_status_sequences(payload: dict, event_override: Optional[str] = None
             return []
         state, msg = stop
         if state == "working":
-            return [
-                ("working", None, WORKING_WAIT_MSG, None),
-                ("working", None, "awaiting-subagents", "drain"),
-            ]
+            if payload.get("fullyIdle") is False:
+                # Emit ONLY child record id=drain so the root task summary is preserved.
+                return [("working", None, "awaiting-subagents", "drain")]
+            return [("working", None, WORKING_WAIT_MSG, None)]
         return [
             (state, None, msg, None),
             ("clear", None, None, "drain"),
@@ -112,6 +112,12 @@ def format_osc7501(
     return f"\x1b]7501;{body}\x1b\\".encode("ascii")
 
 
+def is_agy_proc(comm: str) -> bool:
+    """Match both `agy` and versioned `agy.<ver>` process names."""
+    base = os.path.basename(comm)
+    return base == "agy" or base.startswith("agy.")
+
+
 def find_agy_tty() -> Optional[str]:
     """Walk parent process chain to locate the controlling tty of agy."""
     pid = os.getppid()
@@ -137,7 +143,7 @@ def find_agy_tty() -> Optional[str]:
             break
         tty = parts[1].strip()
         comm = parts[2].strip()
-        if os.path.basename(comm) == "agy":
+        if is_agy_proc(comm):
             return tty
         pid = ppid
     return None

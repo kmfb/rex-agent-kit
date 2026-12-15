@@ -86,12 +86,9 @@ test("edge wakeup + updated_at dedupe + debounce", function()
   assert(a4[1].text:find("rem=18/20", 1, true))
 end)
 
-test("target busy queues notifications and flushes FIFO when idle", function()
+test("target busy queues FIFO and flushes on root done or status_removed", function()
   local now = make_clock(2000)
-  local w = core.new_watcher({
-    target = "block:radar",
-    now = now,
-  })
+  local w = core.new_watcher({ target = "block:radar", now = now })
 
   assert(#w:on_status_changed("block:radar", "radar", nil, { state = "working", app = "antigravity" }) == 0)
   assert(w.target_busy == true)
@@ -107,83 +104,121 @@ test("target busy queues notifications and flushes FIFO when idle", function()
     updated_at = "t2",
     msg = "Waiting for user answer",
   })
-  assert(#a1 == 0 and #a2 == 0)
-  assert(#w.queue == 2)
+  assert(#a1 == 0 and #a2 == 0 and #w.queue == 2)
 
   local flushed = w:on_status_changed("block:radar", "radar", nil, { state = "done", app = "antigravity" })
   assert(#flushed == 2)
   assert(flushed[1].text:find("label=feat:a", 1, true))
   assert(flushed[2].text:find("label=feat:b", 1, true))
-  assert(#w.queue == 0)
+  assert(#w.queue == 0 and w.target_busy == false)
+
+  -- Verify program_status_removed on root resets target_busy and flushes queued messages.
+  w:on_status_changed("block:radar", "radar", nil, { state = "working", app = "antigravity" })
+  assert(w.target_busy == true)
+  w:on_status_changed("block:w3", "feat:c", nil, { state = "done", app = "codex", updated_at = "t3" })
+  assert(#w.queue == 1)
+  local unflushed = w:on_status_removed("block:radar", { "drain" })
+  assert(#unflushed == 0 and w.target_busy == true)
+  local unblocked = w:on_status_removed("block:radar", { "" })
+  assert(#unblocked == 1 and unblocked[1].text:find("label=feat:c", 1, true))
+  assert(w.target_busy == false)
 end)
 
-test("lost wakeup regression: drain resolves to DRAIN_IDLE when parent+child turn idle", function()
-  local now, advance = make_clock(3000)
-  local w = core.new_watcher({
-    target = "block:radar",
-    now = now,
-  })
-
-  local a1 = w:on_status_changed("block:w1", "feat:swarm", "drain", {
-    state = "working",
-    app = "agy",
-    msg = "awaiting-subagents",
-  })
-  assert(#a1 == 1 and a1[1].type == "start_drain")
-  assert(w.drains["block:w1"] ~= nil)
-
-  -- Child still running after 30s -> keep polling, 0 notifications.
-  advance(30)
-  local a2 = w:evaluate_drain(
-    "block:w1",
-    "feat:swarm",
-    { runState = "RUN_STATE_IDLE", updateTime = "2026-12-14T10:01:00Z" },
-    { { runState = "RUN_STATE_RUNNING" } }
+test("new_delivery_queue serializes writes before \\r and defers request_stop", function()
+  local ops, timers, stopped = {}, {}, false
+  local q = core.new_delivery_queue(
+    function(data)
+      ops[#ops + 1] = data
+      return true
+    end,
+    function(delay, fn)
+      timers[#timers + 1] = { delay = delay, fn = fn }
+    end,
+    function()
+      stopped = true
+    end
   )
-  assert(#a2 == 0 and w.drains["block:w1"] ~= nil)
 
-  -- 60s later all idle -> cancel drain + deliver DRAIN_IDLE exactly once.
-  advance(30)
-  local a3 = w:evaluate_drain(
-    "block:w1",
-    "feat:swarm",
-    { runState = "RUN_STATE_IDLE", updateTime = "2026-12-14T10:01:30Z" },
-    { { runState = "RUN_STATE_IDLE" } }
-  )
-  assert(#a3 == 2)
-  assert(a3[1].type == "cancel_drain")
-  assert(a3[2].type == "deliver" and a3[2].text:find("msg=DRAIN_IDLE", 1, true))
-  assert(w.drains["block:w1"] == nil)
+  q:enqueue("msg1")
+  q:enqueue("msg2")
+  q:request_stop()
+
+  -- First item written, second NOT written yet until first `\r` + settle completes.
+  assert(#ops == 1 and ops[1] == "msg1" and stopped == false)
+  assert(#timers == 1 and timers[1].delay == 0.35)
+
+  table.remove(timers, 1).fn() -- writes "\r"
+  assert(#ops == 2 and ops[2] == "\r" and stopped == false)
+  table.remove(timers, 1).fn() -- pumps msg2
+  assert(#ops == 3 and ops[3] == "msg2" and stopped == false)
+  table.remove(timers, 1).fn() -- writes "\r" for msg2
+  assert(#ops == 4 and ops[4] == "\r" and stopped == false)
+  table.remove(timers, 1).fn() -- queue empty -> schedules stop
+  assert(stopped == false and #timers == 1)
+  table.remove(timers, 1).fn()
+  assert(stopped == true)
 end)
 
-test("legitimate subagent wait returning parent to RUNNING cancels drain with 0 false positives", function()
+test("15m WATCH-STALL detection and read_terminal_tail pagination", function()
   local now, advance = make_clock(4000)
   local w = core.new_watcher({
     target = "block:radar",
-    drain_timeout_sec = 300,
+    stall_threshold_sec = 900,
     now = now,
   })
 
-  w:on_status_changed("block:w1", "feat:swarm", "drain", { state = "working", app = "antigravity" })
-  advance(10)
-  local a = w:evaluate_drain(
-    "block:w1",
-    "feat:swarm",
-    { runState = "RUN_STATE_RUNNING", updateTime = "t" },
-    {}
-  )
-  assert(#a == 1 and a[1].type == "cancel_drain")
-  assert(w.drains["block:w1"] == nil and w.turns_used == 0)
+  local fp1 = core.tail_fingerprint("working...\nstep 1\n")
+  w:baseline_block("block:w1", { state = "working", app = "antigravity" }, fp1)
 
-  -- Drain timeout also cancels cleanly without emitting false done.
-  w:on_status_changed("block:w2", "feat:swarm2", "drain", { state = "working", app = "antigravity" })
-  advance(305)
-  local b = w:evaluate_drain("block:w2", "feat:swarm2", { runState = "RUN_STATE_IDLE", updateTime = "t2" }, { { runState = "RUN_STATE_RUNNING" } })
-  assert(#b == 1 and b[1].type == "cancel_drain")
-  assert(w.turns_used == 0)
+  -- Unchanged at 899s -> no alert.
+  advance(899)
+  assert(#w:evaluate_stall("block:w1", "feat:x", fp1) == 0)
+
+  -- Unchanged at 900s -> emits WATCH-STALL once.
+  advance(1)
+  local a1 = w:evaluate_stall("block:w1", "feat:x", fp1)
+  assert(#a1 == 1 and a1[1].text:find("[WATCH-STALL]", 1, true))
+  assert(a1[1].text:find("idle_min=15", 1, true))
+
+  -- Does not spam repeat stall alerts on unchanged screen.
+  advance(300)
+  assert(#w:evaluate_stall("block:w1", "feat:x", fp1) == 0)
+
+  -- Changing screen output resets timer; after another 900s triggers again.
+  local fp2 = core.tail_fingerprint("working...\nstep 2\n")
+  assert(#w:evaluate_stall("block:w1", "feat:x", fp2) == 0)
+  advance(900)
+  local a2 = w:evaluate_stall("block:w1", "feat:x", fp2)
+  assert(#a2 == 1 and a2[1].text:find("[WATCH-STALL]", 1, true))
+
+  -- Test read_terminal_tail blob_read pagination.
+  local calls = {}
+  local tail = core.read_terminal_tail(function(method, args)
+    calls[#calls + 1] = method
+    if method == "format" then
+      return { id = "blob-1", content = "short", total = 100 }
+    elseif method == "blob_read" then
+      if args.offset == 0 then
+        return { data = "line1\nline2\n", eof = false, total = 100 }
+      else
+        return { data = "line3\n", eof = true, total = 100 }
+      end
+    end
+  end, 2)
+  assert(#tail == 2 and tail[1] == "line2" and tail[2] == "line3")
 end)
 
-test("cross-agent OSC 7501, conversationId extraction, dispatch gate, and turn budget", function()
+test("is_stuck_in_input_bar, build_dispatch_prompt, conversationId, deferred budget stop", function()
+  assert(core.is_stuck_in_input_bar({
+    "──────────────────────────",
+    "> 任务同步：[Pasted text 120 chars]",
+    "──────────────────────────",
+  }, "任务同步：继续排查") == true)
+  assert(core.is_stuck_in_input_bar({
+    "Running tests...",
+    "All checks passed.",
+  }, "Run tests") == false)
+
   local cid = core.extract_conversation_id({
     {
       command = { "agy", "--resume", "c0fc4368-b0ea-41ac-9b38-8440ad124662", "--mode", "plan" },
@@ -192,36 +227,39 @@ test("cross-agent OSC 7501, conversationId extraction, dispatch gate, and turn b
   })
   assert(cid == "c0fc4368-b0ea-41ac-9b38-8440ad124662")
 
-  local p1, err1 = core.build_dispatch_prompt({ mode = "single", prompt = "Fix\nbug" })
-  assert(p1 == nil and err1:find("reason", 1, true))
-  local p2, err2 = core.build_dispatch_prompt({ mode = "single", reason = "<=25 files", prompt = "Fix\n  bug" })
-  assert(p2 == "Fix bug" and err2 == nil)
-  local p3 = core.build_dispatch_prompt({ mode = "swarm", prompt = "Big refactor" })
-  assert(p3:find("swarm(action='kill')", 1, true))
+  local b1, e1 = core.build_dispatch_prompt({ mode = "single", prompt = "Fix\nbug" })
+  assert(b1 == nil and e1:find("single line", 1, true))
+  local b2, e2 = core.build_dispatch_prompt({ mode = "single", prompt = "Fix bug" })
+  assert(b2 == nil and e2:find("reason", 1, true))
+  local b3 = core.build_dispatch_prompt({ mode = "swarm", prompt = "Big refactor" })
+  assert(b3.prefix_added == true and b3.reminder_added == true and b3.cleanup_reminder_added == true)
+  assert(b3.payload:match("^/swarm Big refactor") and b3.payload:find("swarm(action='kill')", 1, true))
 
+  -- Turn budget exhaustion while target_busy defers stop until target flushes.
   local now, advance = make_clock(5000)
   local w = core.new_watcher({ target = "block:radar", max_turns = 1, debounce_sec = 0, now = now })
-
-  -- Non-agy agent works natively via OSC 7501 and does not start drain.
   local d1 = w:on_status_changed("block:codex", "codex-tab", "drain", { state = "working", app = "codex" })
   assert(#d1 == 0)
   local d2 = w:on_status_changed("block:codex", "codex-tab", nil, { state = "done", app = "codex", updated_at = "c1" })
   assert(#d2 == 1 and d2[1].type == "deliver")
 
-  -- Second event hits max_turns=1 -> emits budget_exhausted + stop.
+  w:on_status_changed("block:radar", "radar", nil, { state = "working", app = "antigravity" })
   advance(1)
   local d3 = w:on_status_changed("block:claude", "claude-tab", nil, { state = "done", app = "claude-code", updated_at = "c2" })
-  assert(#d3 == 2)
-  assert(d3[1].text:find("state=budget_exhausted", 1, true))
-  assert(d3[2].type == "stop" and d3[2].reason == "budget_exhausted")
+  assert(#d3 == 0 and #w.queue == 1 and w.pending_stop == true)
+  local flushed = w:set_target_busy(false)
+  assert(#flushed == 2 and flushed[1].text:find("state=budget_exhausted", 1, true) and flushed[2].type == "stop")
 end)
 
-test("level reconcile baselines history and catches missed idle transitions", function()
-  local now = make_clock(6000)
-  local w = core.new_watcher({ target = "block:radar", now = now })
+test("level reconcile catches missed terminal edge (unless drain) and triggers stall", function()
+  local now, advance = make_clock(6000)
+  local w = core.new_watcher({ target = "block:radar", stall_threshold_sec = 900, now = now })
 
   w:baseline_block("block:old", { state = "done", app = "antigravity", updated_at = "old-ts" })
+  local working_fp = core.tail_fingerprint("building...")
+  w:baseline_block("block:stalled", { state = "working", app = "agy" }, working_fp)
 
+  advance(900)
   local actions = w:on_reconcile_snapshot({
     {
       block_id = "block:old",
@@ -231,17 +269,29 @@ test("level reconcile baselines history and catches missed idle transitions", fu
     },
     {
       block_id = "block:missed",
-      label = "ops:e2e",
-      root_record = { state = "working", effective_app = "antigravity", updated_at = "w-ts" },
+      label = "feat:missed",
+      root_record = { state = "done", app = "antigravity", updated_at = "new-ts", msg = "NO_TOOL_CALL" },
       has_drain = false,
-      conv_state = { runState = "RUN_STATE_IDLE", updateTime = "2026-12-14T11:00:00Z" },
-      child_states = {},
+    },
+    {
+      block_id = "block:drain_active",
+      label = "feat:swarm",
+      root_record = { state = "working", app = "antigravity" },
+      has_drain = true,
+      capture_fp = core.tail_fingerprint("subagent running " .. tostring(now())),
+    },
+    {
+      block_id = "block:stalled",
+      label = "feat:hung",
+      root_record = { state = "working", effective_app = "agy" },
+      has_drain = false,
+      capture_fp = working_fp,
     },
   })
 
-  assert(#actions == 1 and actions[1].type == "deliver")
-  assert(actions[1].text:find("label=ops:e2e", 1, true))
-  assert(actions[1].text:find("msg=RECONCILE_IDLE", 1, true))
+  assert(#actions == 2)
+  assert(actions[1].type == "deliver" and actions[1].text:find("label=feat:missed", 1, true))
+  assert(actions[2].type == "deliver" and actions[2].text:find("[WATCH-STALL]", 1, true) and actions[2].text:find("label=feat:hung", 1, true))
 end)
 
 print(string.format("All %d tests passed.", passed))

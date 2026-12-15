@@ -70,7 +70,7 @@ class TestAgyStatusHook(unittest.TestCase):
             ],
         )
 
-    def test_stop_not_fully_idle_emits_drain_child_record(self):
+    def test_stop_not_fully_idle_emits_only_drain_child_record(self):
         seqs = hook.compute_status_sequences(
             {
                 "hookEventName": "Stop",
@@ -80,10 +80,7 @@ class TestAgyStatusHook(unittest.TestCase):
         )
         self.assertEqual(
             seqs,
-            [
-                ("working", None, hook.WORKING_WAIT_MSG, None),
-                ("working", None, "awaiting-subagents", "drain"),
-            ],
+            [("working", None, "awaiting-subagents", "drain")],
         )
 
     def test_stop_error_and_user_canceled(self):
@@ -101,6 +98,12 @@ class TestAgyStatusHook(unittest.TestCase):
         )
         self.assertEqual(cancel_seqs[0], ("idle", None, None, None))
         self.assertEqual(cancel_seqs[1], ("clear", None, None, "drain"))
+
+    def test_is_agy_proc_versioned_binary(self):
+        self.assertTrue(hook.is_agy_proc("agy"))
+        self.assertTrue(hook.is_agy_proc("/usr/local/bin/agy.1.5.30"))
+        self.assertFalse(hook.is_agy_proc("zsh"))
+        self.assertFalse(hook.is_agy_proc("python3"))
 
     def test_format_osc7501_with_record_id(self):
         wire = hook.format_osc7501("working", msg="awaiting-subagents", record_id="drain").decode("ascii")
