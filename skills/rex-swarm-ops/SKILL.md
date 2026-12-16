@@ -36,11 +36,12 @@ Lightweight engineering rules for multi-tab Agent orchestration using Rex-native
 
 ## 3. Cross-Tab Dispatch (`rex do agent_dispatch`)
 
-- Dispatch tasks via Rex's `init.lua` action instead of raw `rex send` so single-line validation, `mode` gate (`mode=single reason="..."` vs `mode=swarm` auto-prepending `/swarm ` + WIP/kill reminders), busy-tab rejection, settle delay, and `stuck_warning` post-submit inspection are enforced natively:
+- Dispatch tasks via Rex's `init.lua` action instead of raw `rex send` so single-line validation, `mode` gate (`mode=single reason="..."` vs `mode=swarm` auto-prepending `/swarm ` + WIP/kill reminders), busy-tab rejection, settle delay, **OSC 7501 `working` post-condition assertion** (+ 1 self-healing Enter retry, failing non-zero if stuck), and `stuck_warning` post-submit inspection are enforced natively across all Agent CLIs:
   ```sh
   rex do agent_dispatch label=feat:auth mode=swarm ensure_watch=true cwd="$PWD" prompt="Implement auth module with unit tests" --json
   rex do agent_dispatch block="$worker_block" mode=single reason="Run scoped lint" prompt="Run lint check" dry_run=true --json
   ```
+- `bin/rex-guard` (`~/.config/rex/bin/rex`) enforces this at the OS/CLI boundary for any Agent (Claude Code, Codex, Antigravity, OpenCode): raw `rex send` without a submit newline targeting an OSC 7501 agent pane exits `2` (`--allow-raw-send` / `REX_ALLOW_RAW_SEND=1` overrides intentional keystrokes).
 - Inspect live session state via:
   ```sh
   rex do agent_status --json

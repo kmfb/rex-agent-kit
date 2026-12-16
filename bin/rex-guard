@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Agent-agnostic OS/CLI guard for Superlogical Rex.
+# Refuses raw `rex send` without submit newline on OSC 7501 agent panes so
+# prompts never silently sit unsubmitted inside a TUI input box.
+
+resolve_self_dirs() {
+  local src="${BASH_SOURCE[0]}"
+  local dir
+  dir="$(cd "$(dirname "$src")" && pwd -P)"
+  printf '%s\n' "$dir"
+  if [ -L "$src" ]; then
+    local target
+    target="$(readlink "$src" || true)"
+    if [ -n "$target" ]; then
+      if [[ "$target" != /* ]]; then
+        target="$(dirname "$src")/$target"
+      fi
+      (cd "$(dirname "$target")" && pwd -P) || true
+    fi
+  fi
+}
+
+resolve_real_rex() {
+  if [ -n "${REX_REAL_BIN:-}" ] && [ -x "${REX_REAL_BIN}" ]; then
+    printf '%s\n' "$REX_REAL_BIN"
+    return 0
+  fi
+
+  local self_dirs=()
+  local d
+  while IFS= read -r d; do
+    [ -n "$d" ] && self_dirs+=("$d")
+  done < <(resolve_self_dirs)
+
+  local IFS=':'
+  local path_entry cand cand_dir skip
+  for path_entry in $PATH; do
+    [ -n "$path_entry" ] || continue
+    cand="${path_entry%/}/rex"
+    [ -x "$cand" ] || continue
+    cand_dir="$(cd "$(dirname "$cand")" && pwd -P 2>/dev/null || true)"
+    skip=0
+    for d in "${self_dirs[@]}"; do
+      if [ "$cand_dir" = "$d" ]; then
+        skip=1
+        break
+      fi
+    done
+    [ "$skip" -eq 0 ] || continue
+    printf '%s\n' "$cand"
+    return 0
+  done
+
+  return 1
+}
+
+REAL_REX="$(resolve_real_rex || true)"
+if [ -z "$REAL_REX" ]; then
+  echo "rex-guard: could not locate real rex binary on PATH (set REX_REAL_BIN)" >&2
+  exit 127
+fi
+
+# Zero-overhead fast path for every command other than `rex send`.
+if [ $# -eq 0 ] || [ "$1" != "send" ]; then
+  exec "$REAL_REX" "$@"
+fi
+
+if [ "${REX_ALLOW_RAW_SEND:-0}" = "1" ]; then
+  exec "$REAL_REX" "$@"
+fi
+
+shift # consume "send"
+FORWARD_ARGS=()
+TARGET_BLOCK="${REX_BLOCK:-}"
+HAS_TEXT=0
+TEXT_ARG=""
+ALLOW_FLAG=0
+HELP_FLAG=0
+END_OF_OPTS=0
+
+while [ $# -gt 0 ]; do
+  arg="$1"
+  if [ "$END_OF_OPTS" -eq 1 ]; then
+    if [ "$HAS_TEXT" -eq 0 ]; then
+      HAS_TEXT=1
+      TEXT_ARG="$arg"
+    fi
+    FORWARD_ARGS+=("$arg")
+    shift
+    continue
+  fi
+
+  case "$arg" in
+    --allow-raw-send)
+      ALLOW_FLAG=1
+      shift
+      continue
+      ;;
+    -h|--help)
+      HELP_FLAG=1
+      FORWARD_ARGS+=("$arg")
+      shift
+      continue
+      ;;
+    --)
+      END_OF_OPTS=1
+      FORWARD_ARGS+=("$arg")
+      shift
+      continue
+      ;;
+    -b|--block)
+      FORWARD_ARGS+=("$arg")
+      if [ $# -ge 2 ]; then
+        TARGET_BLOCK="$2"
+        FORWARD_ARGS+=("$2")
+        shift 2
+      else
+        shift
+      fi
+      continue
+      ;;
+    --block=*)
+      TARGET_BLOCK="${arg#*=}"
+      FORWARD_ARGS+=("$arg")
+      shift
+      continue
+      ;;
+    -s|--session|-w|--window|-S|--server|-C|--client|--timeout|--color)
+      FORWARD_ARGS+=("$arg")
+      if [ $# -ge 2 ]; then
+        FORWARD_ARGS+=("$2")
+        shift 2
+      else
+        shift
+      fi
+      continue
+      ;;
+    --session=*|--window=*|--server=*|--client=*|--timeout=*|--color=*)
+      FORWARD_ARGS+=("$arg")
+      shift
+      continue
+      ;;
+    -v|-vv|-vvv|--autostart)
+      FORWARD_ARGS+=("$arg")
+      shift
+      continue
+      ;;
+    -*)
+      FORWARD_ARGS+=("$arg")
+      shift
+      continue
+      ;;
+    *)
+      if [ "$HAS_TEXT" -eq 0 ]; then
+        HAS_TEXT=1
+        TEXT_ARG="$arg"
+      fi
+      FORWARD_ARGS+=("$arg")
+      shift
+      continue
+      ;;
+  esac
+done
+
+if [ "$HELP_FLAG" -eq 1 ] || [ "$ALLOW_FLAG" -eq 1 ]; then
+  if [ "${#FORWARD_ARGS[@]}" -eq 0 ]; then
+    exec "$REAL_REX" send
+  fi
+  exec "$REAL_REX" send "${FORWARD_ARGS[@]}"
+fi
+
+if [ -z "$TARGET_BLOCK" ]; then
+  if [ "${#FORWARD_ARGS[@]}" -eq 0 ]; then
+    exec "$REAL_REX" send
+  fi
+  exec "$REAL_REX" send "${FORWARD_ARGS[@]}"
+fi
+
+# Allow explicit submit newlines or tiny interactive confirmations/control chars.
+if [ "$HAS_TEXT" -eq 1 ]; then
+  if [[ "$TEXT_ARG" == *$'\n'* ]] || [[ "$TEXT_ARG" == *$'\r'* ]]; then
+    exec "$REAL_REX" send "${FORWARD_ARGS[@]}"
+  fi
+  if [ "${#TEXT_ARG}" -le 8 ]; then
+    exec "$REAL_REX" send "${FORWARD_ARGS[@]}"
+  fi
+else
+  # Stdin omitted & interactive tty: pass through cleanly.
+  if [ -t 0 ]; then
+    if [ "${#FORWARD_ARGS[@]}" -eq 0 ]; then
+      exec "$REAL_REX" send
+    fi
+    exec "$REAL_REX" send "${FORWARD_ARGS[@]}"
+  fi
+fi
+
+# Query Rex Server OSC 7501 status for the target pane before allowing raw long send.
+STATUS_JSON="$("$REAL_REX" block call -b "$TARGET_BLOCK" program_status '{}' 2>/dev/null || true)"
+AGENT_APP_RE='"(effective_app|app)"[[:space:]]*:[[:space:]]*"(antigravity|agy|claude-code|claude|codex|opencode)"'
+
+if [[ "$STATUS_JSON" =~ $AGENT_APP_RE ]]; then
+  matched_app="${BASH_REMATCH[2]}"
+  {
+    echo "rex-guard: refused raw \`rex send\` to OSC 7501 agent pane (block=${TARGET_BLOCK}, app=${matched_app}) because \`rex send\` does not press Enter or verify state transition."
+    echo "Use: rex do agent_dispatch block=${TARGET_BLOCK} mode=single reason=\"<why>\" prompt=\"<one-line prompt>\" --json"
+    echo "(Pass --allow-raw-send or REX_ALLOW_RAW_SEND=1 only for intentional raw keystrokes.)"
+  } >&2
+  exit 2
+fi
+
+if [ "${#FORWARD_ARGS[@]}" -eq 0 ]; then
+  exec "$REAL_REX" send
+fi
+exec "$REAL_REX" send "${FORWARD_ARGS[@]}"

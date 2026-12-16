@@ -108,6 +108,7 @@ rex.action({
     cmd = "string?",
     settle_sec = "number?",
     verify_sec = "number?",
+    strict = "boolean?",
     dry_run = "boolean?",
     ensure_watch = "boolean?",
     target = "string?",
@@ -160,7 +161,8 @@ rex.action({
     end
 
     local settle_sec = tonumber(args.settle_sec) or 1.5
-    local verify_sec = tonumber(args.verify_sec) or 2.0
+    local verify_sec = tonumber(args.verify_sec) or 3.0
+    local strict = (args.strict ~= false)
     if settle_sec < 0 or verify_sec < 0 then
       error("settle_sec and verify_sec must be >= 0", 0)
     end
@@ -187,6 +189,7 @@ rex.action({
 
     local target_block = args.target or ctx.block_id or resolve_active_block(view)
     local created_window_id, tail, stuck_warning = nil, {}, false
+    local verified_by, retried_enter, post_state = nil, false, nil
 
     if dispatched_block and dispatched_block ~= "" then
       local ps = call_terminal(dispatched_block, "program_status", {})
@@ -205,10 +208,32 @@ rex.action({
       if not kok then
         error("enter write failed: " .. tostring(kerr), 0)
       end
-      if verify_sec > 0 then
-        sleep_sec(verify_sec)
-        tail = capture_tail_lines(dispatched_block, 12)
-        stuck_warning = core.is_stuck_in_input_bar(tail, built.payload)
+      local vres = core.verify_dispatch_delivery({
+        payload = built.payload,
+        block_id = dispatched_block,
+        pre_root = root,
+        verify_sec = verify_sec,
+        retry_sec = 2.0,
+        strict = strict,
+        read_status_fn = function()
+          local cur = call_terminal(dispatched_block, "program_status", {})
+          return core.find_root_and_drain(cur and cur.records)
+        end,
+        capture_tail_fn = function()
+          return capture_tail_lines(dispatched_block, 12)
+        end,
+        send_enter_fn = function()
+          return call_terminal(dispatched_block, "write", { data = "\r" })
+        end,
+        sleep_fn = sleep_sec,
+      })
+      tail = vres.tail or {}
+      stuck_warning = (vres.stuck_warning == true)
+      verified_by = vres.verified_by
+      retried_enter = (vres.retried_enter == true)
+      post_state = vres.post_state
+      if not vres.ok and strict then
+        error(vres.err or "dispatch post-condition failed", 0)
       end
     else
       local base_cmd = (args.cmd and args.cmd ~= "") and args.cmd or "agy --mode auto"
@@ -275,6 +300,9 @@ rex.action({
       block_id = dispatched_block,
       window_id = created_window_id,
       mode = built.mode,
+      verified_by = verified_by,
+      retried_enter = retried_enter,
+      post_state = post_state,
       stuck_warning = stuck_warning,
       tail = tail,
       watch_started = watch_started,

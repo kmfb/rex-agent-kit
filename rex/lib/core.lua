@@ -398,6 +398,180 @@ function M.is_stuck_in_input_bar(tail_lines, payload)
   return false
 end
 
+--- Verify dispatch delivery via OSC 7501 transition + 1 self-healing Enter retry + tail check.
+-- Keeps zero Rex runtime deps via injectable callbacks so lua5.1 unit tests exercise every branch.
+function M.verify_dispatch_delivery(opts)
+  opts = opts or {}
+  local payload = opts.payload or ""
+  local block_id = tostring(opts.block_id or "")
+  local pre_root = opts.pre_root
+  local had_osc7501 = (type(pre_root) == "table")
+  local pre_updated_at = had_osc7501 and pre_root.updated_at or nil
+  local verify_sec = tonumber(opts.verify_sec)
+  if verify_sec == nil then
+    verify_sec = 3.0
+  end
+  local retry_sec = tonumber(opts.retry_sec)
+  if retry_sec == nil then
+    retry_sec = 2.0
+  end
+  local poll_interval = tonumber(opts.poll_interval) or 0.4
+  if poll_interval <= 0 then
+    poll_interval = 0.4
+  end
+  local strict = (opts.strict ~= false)
+
+  local read_status_fn = opts.read_status_fn or function()
+    return nil, nil
+  end
+  local capture_tail_fn = opts.capture_tail_fn or function()
+    return {}
+  end
+  local send_enter_fn = opts.send_enter_fn or function()
+    return true, nil
+  end
+  local sleep_fn = opts.sleep_fn or function() end
+
+  local last_state = had_osc7501 and pre_root.state or nil
+
+  local function check_osc_transition()
+    local root, drain = read_status_fn()
+    if type(root) == "table" and root.state ~= nil then
+      last_state = root.state
+    end
+    if (type(root) == "table" and root.state == "working") or drain ~= nil then
+      return "osc7501_working", root
+    end
+    if
+      had_osc7501
+      and type(root) == "table"
+      and M.is_terminal_state(root.state)
+      and type(root.updated_at) == "string"
+      and root.updated_at ~= ""
+      and root.updated_at ~= pre_updated_at
+    then
+      return "osc7501_completed", root
+    end
+    return nil, root
+  end
+
+  local function poll_for_transition(budget_sec)
+    local elapsed = 0
+    local kind, root = check_osc_transition()
+    if kind then
+      return kind, root
+    end
+    while elapsed < budget_sec do
+      local step = math.min(poll_interval, budget_sec - elapsed)
+      if step <= 0 then
+        break
+      end
+      sleep_fn(step)
+      elapsed = elapsed + step
+      kind, root = check_osc_transition()
+      if kind then
+        return kind, root
+      end
+    end
+    return nil, root
+  end
+
+  if had_osc7501 and verify_sec > 0 then
+    local kind = poll_for_transition(verify_sec)
+    if kind then
+      return {
+        ok = true,
+        verified_by = kind,
+        retried_enter = false,
+        stuck_warning = false,
+        post_state = last_state,
+        tail = capture_tail_fn(),
+      }
+    end
+  elseif not had_osc7501 and verify_sec > 0 then
+    sleep_fn(verify_sec)
+  end
+
+  local tail = capture_tail_fn()
+  local stuck = M.is_stuck_in_input_bar(tail, payload)
+  local retried = false
+
+  if stuck or had_osc7501 then
+    retried = true
+    local eok, eerr = send_enter_fn()
+    if not eok then
+      return {
+        ok = false,
+        err = "enter retry failed: " .. tostring(eerr),
+        verified_by = "retry_write_failed",
+        retried_enter = true,
+        stuck_warning = true,
+        post_state = last_state,
+        tail = tail,
+      }
+    end
+
+    if had_osc7501 and retry_sec > 0 then
+      local kind = poll_for_transition(retry_sec)
+      if kind then
+        return {
+          ok = true,
+          verified_by = kind .. "_after_retry",
+          retried_enter = true,
+          stuck_warning = false,
+          post_state = last_state,
+          tail = capture_tail_fn(),
+        }
+      end
+    elseif retry_sec > 0 then
+      sleep_fn(retry_sec)
+    end
+
+    tail = capture_tail_fn()
+    stuck = M.is_stuck_in_input_bar(tail, payload)
+  end
+
+  if stuck then
+    return {
+      ok = false,
+      err = "dispatch post-condition failed: payload still stuck in input bar after enter retry (block="
+        .. block_id
+        .. ")",
+      verified_by = "stuck_in_input_bar",
+      retried_enter = retried,
+      stuck_warning = true,
+      post_state = last_state,
+      tail = tail,
+    }
+  end
+
+  if had_osc7501 then
+    local msg = "dispatch post-condition failed: OSC 7501 pane did not transition to working (state="
+      .. tostring(last_state)
+      .. ", block="
+      .. block_id
+      .. ")"
+    return {
+      ok = not strict,
+      err = msg,
+      verified_by = strict and "no_osc7501_transition" or "unverified_lenient",
+      retried_enter = retried,
+      stuck_warning = true,
+      post_state = last_state,
+      tail = tail,
+    }
+  end
+
+  return {
+    ok = true,
+    verified_by = "tail_clear",
+    retried_enter = retried,
+    stuck_warning = false,
+    post_state = last_state,
+    tail = tail,
+  }
+end
+
 local function format_watch_line(tag, field, val, ev)
   local label = M.sanitize_single_line(ev.label or ev.block_id or "unknown", 48)
   local msg = M.sanitize_single_line(ev.msg or "", 120)

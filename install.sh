@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 mkdir -p \
   "$HOME/.local/bin" \
-  "$HOME/.config/rex" \
+  "$HOME/.config/rex/bin" \
   "$HOME/.gemini/antigravity-cli/config" \
   "$HOME/.gemini/antigravity-cli/skills" \
   "$HOME/.agents/skills"
@@ -14,6 +14,16 @@ for bin_file in rex-watch rex-agy-status-hook rex-agy-resume-hook; do
   chmod +x "$REPO_ROOT/bin/$bin_file"
   ln -sfn "$REPO_ROOT/bin/$bin_file" "$HOME/.local/bin/$bin_file"
 done
+
+chmod +x "$REPO_ROOT/bin/rex-guard"
+ln -sfn "$REPO_ROOT/bin/rex-guard" "$HOME/.config/rex/bin/rex"
+
+case ":$PATH:" in
+  *":$HOME/.config/rex/bin:"*":$HOME/.local/bin:"*) ;;
+  *)
+    echo "NOTE: Add 'export PATH=\"\$HOME/.config/rex/bin:\$PATH\"' after ~/.local/bin exports so rex-guard wraps rex." >&2
+    ;;
+esac
 
 # Clean up stale v1 symlink if it still points into this repository.
 target="$HOME/.local/bin/rex-dispatch"

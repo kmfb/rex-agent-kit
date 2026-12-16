@@ -320,5 +320,131 @@ test("exclude blocks by ID, label, and app while dynamic new agy tabs wake witho
   assert(#rec == 1 and rec[1].text:find("block=block:new2", 1, true))
 end)
 
+test("verify_dispatch_delivery passes on immediate OSC 7501 working transition", function()
+  local polls = 0
+  local enters = 0
+  local res = core.verify_dispatch_delivery({
+    payload = "Build 5 iOS",
+    block_id = "block:w1",
+    pre_root = { state = "done", updated_at = "t0" },
+    verify_sec = 2.0,
+    read_status_fn = function()
+      polls = polls + 1
+      if polls >= 2 then
+        return { state = "working", updated_at = "t1" }, nil
+      end
+      return { state = "done", updated_at = "t0" }, nil
+    end,
+    capture_tail_fn = function()
+      return { "Working..." }
+    end,
+    send_enter_fn = function()
+      enters = enters + 1
+      return true, nil
+    end,
+  })
+  assert(res.ok == true and res.verified_by == "osc7501_working")
+  assert(res.retried_enter == false and res.stuck_warning == false and enters == 0)
+end)
+
+test("verify_dispatch_delivery auto-retries Enter when stuck then transitions to working", function()
+  local retried = false
+  local res = core.verify_dispatch_delivery({
+    payload = "Build 5 iOS long instruction",
+    block_id = "block:w2",
+    pre_root = { state = "done", updated_at = "t0" },
+    verify_sec = 0.8,
+    retry_sec = 0.8,
+    read_status_fn = function()
+      if retried then
+        return { state = "working", updated_at = "t1" }, nil
+      end
+      return { state = "done", updated_at = "t0" }, nil
+    end,
+    capture_tail_fn = function()
+      if retried then
+        return { "Generating..." }
+      end
+      return { "> Build 5 iOS long instruction" }
+    end,
+    send_enter_fn = function()
+      retried = true
+      return true, nil
+    end,
+  })
+  assert(res.ok == true and res.verified_by == "osc7501_working_after_retry")
+  assert(res.retried_enter == true and res.stuck_warning == false)
+end)
+
+test("verify_dispatch_delivery fails non-ok when OSC 7501 pane never transitions after retry", function()
+  local enters = 0
+  local res = core.verify_dispatch_delivery({
+    payload = "Fix tests",
+    block_id = "block:w3",
+    pre_root = { state = "done", updated_at = "t0" },
+    verify_sec = 0.8,
+    retry_sec = 0.8,
+    read_status_fn = function()
+      return { state = "done", updated_at = "t0" }, nil
+    end,
+    capture_tail_fn = function()
+      return { "ready" }
+    end,
+    send_enter_fn = function()
+      enters = enters + 1
+      return true, nil
+    end,
+  })
+  assert(res.ok == false and enters == 1)
+  assert(res.err:find("did not transition to working", 1, true))
+end)
+
+test("verify_dispatch_delivery fails non-ok when non-OSC pane stays stuck in input bar", function()
+  local enters = 0
+  local res = core.verify_dispatch_delivery({
+    payload = "Run build and test",
+    block_id = "block:plain",
+    pre_root = nil,
+    verify_sec = 0.5,
+    retry_sec = 0.5,
+    capture_tail_fn = function()
+      return { "> Run build and test" }
+    end,
+    send_enter_fn = function()
+      enters = enters + 1
+      return true, nil
+    end,
+  })
+  assert(res.ok == false and enters == 1)
+  assert(res.err:find("still stuck in input bar", 1, true))
+end)
+
+test("verify_dispatch_delivery accepts fast OSC completion and clean non-OSC tail", function()
+  local res_fast = core.verify_dispatch_delivery({
+    payload = "Quick question",
+    block_id = "block:w4",
+    pre_root = { state = "done", updated_at = "t0" },
+    verify_sec = 0.8,
+    read_status_fn = function()
+      return { state = "done", updated_at = "t1" }, nil
+    end,
+    capture_tail_fn = function()
+      return { "Done" }
+    end,
+  })
+  assert(res_fast.ok == true and res_fast.verified_by == "osc7501_completed")
+
+  local res_plain = core.verify_dispatch_delivery({
+    payload = "echo hello",
+    block_id = "block:plain2",
+    pre_root = nil,
+    verify_sec = 0.5,
+    capture_tail_fn = function()
+      return { "hello", "$ " }
+    end,
+  })
+  assert(res_plain.ok == true and res_plain.verified_by == "tail_clear" and res_plain.retried_enter == false)
+end)
+
 print(string.format("All %d tests passed.", passed))
 return { passed = passed }

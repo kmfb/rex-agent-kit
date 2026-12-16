@@ -21,13 +21,14 @@ flowchart LR
    - **Edge (`<1s`) & Serialized Queue**: Reacts to `terminal.program_status_changed` / `terminal.program_status_removed`; queues while `target` is `working`, and drains FIFO through `new_delivery_queue` (`write` → `0.35s` → `\r`) so back-to-back events never collide.
    - **Level Reconcile (`120s`)**: `rex.every(120, ...)` audits `rex.session.view{}` to recover any missed terminal OSC 7501 edge.
    - **15m Stall Probe (`[WATCH-STALL]`)**: Reads the last 20 lines via `format` + `blob_read` and hashes them in pure Lua; emits a one-shot `[WATCH-STALL]` warning when a `working`/`drain` tab shows zero screen changes for `stall_sec=900` (never fakes `done`).
-4. **Native Actions (`rex/agent-kit.lua`)**: `agent_dispatch` and `agent_status` live directly in `init.lua` (`rex.action`), supporting CLI (`rex do ...`), `dry_run=true`, post-submit `stuck_warning` detection (`is_stuck_in_input_bar`), keybindings, and the Rex Command Palette (`rex.ui.pick` / `rex.ui.input`).
+4. **Native Actions & Fail-Fast Dispatch (`rex/agent-kit.lua` + `bin/rex-guard`)**: `agent_dispatch` and `agent_status` live directly in `init.lua` (`rex.action`), supporting CLI (`rex do ...`), `dry_run=true`, **OSC 7501 post-condition assertions** (`working`/`completed` transition + 1 self-healing `\r` retry + non-zero failure if unsubmitted), keybindings, and the Rex Command Palette (`rex.ui.pick` / `rex.ui.input`). At the CLI boundary, `bin/rex-guard` (`~/.config/rex/bin/rex`) refuses raw unsubmitted `rex send` targeting any OSC 7501 agent pane (`agy`, `claude-code`, `codex`, `opencode`), making dispatch safety 100% Agent-agnostic.
 
 ## Components
 
 - **`rex/lib/core.lua`**: Pure Lua 5.1 state machine, `new_delivery_queue`, `read_terminal_tail`, `is_stuck_in_input_bar`, `build_dispatch_prompt`, and `[WATCH-EVENT]` / `[WATCH-STALL]` formatters (zero Rex dependency).
 - **`rex/watch.lua` & `bin/rex-watch`**: Event-driven session watcher + 65-line single-instance POSIX `arm|status|disarm` wrapper.
 - **`rex/agent-kit.lua` & `rex/init.lua`**: Native `agent_dispatch` and `agent_status` actions loaded by `init.lua`.
+- **`bin/rex-guard`**: Zero-dependency PATH guard (`~/.config/rex/bin/rex`) that refuses raw `rex send` prompts on OSC 7501 agent panes (`exit 2`) across all Agent CLIs.
 - **`rex/resume.lua`**: Safe Session Restore trust rules for `agy`, Claude Code, and `lazygit`.
 - **`bin/rex-agy-status-hook` & `bin/rex-agy-resume-hook`**: Stateless OSC 7501 & OSC 7577 hooks wired via `config/hooks.json`.
 - **`zsh/08-rex.zsh`**: Automatic Zsh command OSC 7501 status integration.
@@ -42,7 +43,7 @@ cd rex-agent-kit
 rex config check && rex config reload
 ```
 
-Ensure `~/.local/bin` is on your `PATH`, and optionally source `~/.config/rex/08-rex.zsh` in `~/.zshrc`. Customize allowed directories in `rex/resume.lua` if needed.
+Ensure `~/.config/rex/bin` precedes `~/.local/bin` on your `PATH` (for `bin/rex-guard`), and optionally source `~/.config/rex/08-rex.zsh` in `~/.zshrc`. Customize allowed directories in `rex/resume.lua` if needed.
 
 ## Core Usage
 
@@ -74,6 +75,8 @@ rex do agent_dispatch mode=single reason="Preview gate" prompt="echo ok" dry_run
 ```bash
 rex do tests/core.test.lua          # or: lua5.1 tests/core.test.lua
 python3 tests/hooks.test.py
+python3 tests/guard.test.py
+shellcheck bin/rex-guard install.sh
 rex config check
 gitleaks detect --no-git -s .
 ```
