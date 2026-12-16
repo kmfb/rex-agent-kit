@@ -41,4 +41,4 @@ fi
 ln -sfn "$REPO_ROOT/skills/rex-swarm-ops" "$HOME/.gemini/antigravity-cli/skills/rex-swarm-ops"
 ln -sfn "$REPO_ROOT/skills/rex-swarm-ops" "$HOME/.agents/skills/rex-swarm-ops"
 
-echo "Installed rex-agent-kit (v2.1 Rex-native) from $REPO_ROOT"
+echo "Installed rex-agent-kit (v2.2 Rex-native) from $REPO_ROOT"

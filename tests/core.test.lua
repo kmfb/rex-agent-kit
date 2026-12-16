@@ -294,5 +294,31 @@ test("level reconcile catches missed terminal edge (unless drain) and triggers s
   assert(actions[2].type == "deliver" and actions[2].text:find("[WATCH-STALL]", 1, true) and actions[2].text:find("label=feat:hung", 1, true))
 end)
 
+test("exclude blocks by ID, label, and app while dynamic new agy tabs wake without restart", function()
+  local seen = {
+    ["block:cli1"] = { block_id = "block:cli1", window_label = "worker:main", label = "worker:main" },
+    ["block:study1"] = { block_id = "block:study1", window_label = "study", label = "study" },
+  }
+  local excl = core.parse_exclude_arg("block:cli1,study,droid", seen)
+  assert(excl ~= nil)
+  assert(core.is_block_excluded(excl, "block:cli1", "other", "antigravity") == true)
+  assert(core.is_block_excluded(excl, "block:other", "study", "agy") == true)
+  assert(core.is_block_excluded(excl, "block:any", "worker:main", "droid") == true)
+  assert(core.is_block_excluded(excl, "block:new1", "feat:new-tab", "agy") == false)
+
+  local now = make_clock(6000)
+  local w = core.new_watcher({ target = "block:radar", exclude = excl, debounce_sec = 0, now = now })
+
+  assert(#w:on_status_changed("block:cli1", "worker:main", nil, { state = "done", app = "droid", updated_at = "d1" }) == 0)
+  assert(#w:on_status_changed("block:new1", "feat:new-tab", nil, { state = "done", app = "agy", updated_at = "n1", msg = "NO_TOOL_CALL" }) == 1)
+
+  local rec = w:on_reconcile_snapshot({
+    { block_id = "block:cli1", label = "worker:main", root_record = { state = "done", app = "droid", updated_at = "d2" }, has_drain = false },
+    { block_id = "block:study1", label = "study", root_record = { state = "done", app = "agy", updated_at = "s1" }, has_drain = false },
+    { block_id = "block:new2", label = "feat:later-tab", root_record = { state = "done", app = "agy", updated_at = "n2", msg = "NO_TOOL_CALL" }, has_drain = false },
+  })
+  assert(#rec == 1 and rec[1].text:find("block=block:new2", 1, true))
+end)
+
 print(string.format("All %d tests passed.", passed))
 return { passed = passed }

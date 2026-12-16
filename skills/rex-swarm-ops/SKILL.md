@@ -55,7 +55,7 @@ Lightweight engineering rules for multi-tab Agent orchestration using Rex-native
   2. **Level Reconcile (`120s`)**: `rex.every(120, ...)` audits `rex.session.view{}` to recover missed terminal OSC 7501 edges (ignoring tabs with active `id=drain`).
   3. **15m Stall Probe (`[WATCH-STALL]`)**: hashes the last 20 terminal lines via `format` + `blob_read`; if a `working`/`drain` tab's screen stays unchanged for `>= 900s`, emits a one-shot `[WATCH-STALL]` alert instead of guessing `done`.
 - **Single-instance CLI wrapper**:
-  - `rex-watch arm --coordinator "$REX_BLOCK" --mode safe --max-turns 20 --ttl 8h`
+  - `rex-watch arm --coordinator "$REX_BLOCK" --exclude <label|app|block> --mode safe --max-turns 20 --ttl 8h` (use `--exclude` to ignore long-lived non-worker tabs so new worker tabs are watched without restarting `watch.lua`)
   - `rex-watch status`
   - `rex-watch disarm`
 - **Hard-Stop Rules (disarm and wait for human)**:

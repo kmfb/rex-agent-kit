@@ -224,6 +224,56 @@ function M.parse_only_arg(raw_only, seen)
   return only_set, unresolved
 end
 
+--- Parse `exclude` CLI/rex argument into `{ ids = { [bid] = true }, labels = { [token] = true } }`.
+function M.parse_exclude_arg(raw_exclude, seen)
+  if raw_exclude == nil or raw_exclude == false then
+    return nil
+  end
+  local s = tostring(raw_exclude)
+  if s:match("^%s*$") then
+    return nil
+  end
+  local ids, labels, count = {}, {}, 0
+  for item in s:gmatch("[^,]+") do
+    local trimmed = item:match("^%s*(.-)%s*$")
+    if trimmed ~= "" then
+      count = count + 1
+      local resolved = M.resolve_block_id(trimmed, seen)
+      if resolved then
+        ids[resolved] = true
+      end
+      if trimmed:find("^block:") then
+        ids[trimmed] = true
+      else
+        labels[trimmed] = true
+      end
+    end
+  end
+  if count == 0 then
+    return nil
+  end
+  return { ids = ids, labels = labels }
+end
+
+--- Return true when a block matches any configured exclude ID, window/block label, or app name.
+function M.is_block_excluded(exclude, block_id, label, app)
+  if type(exclude) ~= "table" then
+    return false
+  end
+  if block_id and exclude.ids and exclude.ids[block_id] then
+    return true
+  end
+  if exclude.labels then
+    if label and exclude.labels[label] then
+      return true
+    end
+    if app and exclude.labels[app] then
+      return true
+    end
+  end
+  return false
+end
+
 --- Split terminal text into trimmed trailing non-empty lines.
 function M.split_tail_lines(text, max_lines)
   if type(text) ~= "string" or text == "" then
@@ -486,7 +536,7 @@ function M.new_delivery_queue(write_fn, after_fn, stop_fn, log_fn)
 end
 
 --- Create a pure watcher state machine (OSC 7501 Edge + Level Reconcile + Stall Probe).
--- opts: { target, mode?, max_turns?, debounce_sec?, stall_threshold_sec?, only?, now? }
+-- opts: { target, mode?, max_turns?, debounce_sec?, stall_threshold_sec?, only?, exclude?, now? }
 function M.new_watcher(opts)
   assert(opts and type(opts.target) == "string" and opts.target ~= "", "target is required")
 
@@ -497,6 +547,7 @@ function M.new_watcher(opts)
     debounce_sec = opts.debounce_sec or 15,
     stall_threshold_sec = opts.stall_threshold_sec or 900,
     only = opts.only,
+    exclude = opts.exclude,
     now = opts.now or os.time,
     notified_at = {},
     last_sent_at = {},
@@ -633,10 +684,13 @@ function M.new_watcher(opts)
     if block_id == w.target then
       return (id == nil or id == "") and w:set_target_busy(record.state == "working") or {}
     end
+    local app = record.effective_app or record.app
+    if M.is_block_excluded(w.exclude, block_id, label, app) then
+      return {}
+    end
     if w.only and not w.only[block_id] then
       return {}
     end
-    local app = record.effective_app or record.app
     if not w.only and not M.is_agent_app(app) then
       return {}
     end
@@ -696,9 +750,10 @@ function M.new_watcher(opts)
     end
     for _, item in ipairs(items) do
       local bid = item.block_id
-      if bid and bid ~= w.target and (not w.only or w.only[bid]) then
-        local root, resolved = item.root_record, false
-        local app = root and (root.effective_app or root.app)
+      local root = item.root_record
+      local app = root and (root.effective_app or root.app)
+      if bid and bid ~= w.target and (not w.only or w.only[bid]) and not M.is_block_excluded(w.exclude, bid, item.label, app) then
+        local resolved = false
 
         if root and M.is_terminal_state(root.state) and not item.has_drain then
           w.stalls[bid] = nil

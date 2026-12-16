@@ -5,7 +5,7 @@ REX_BIN="${REX_WATCH_REX_BIN:-rex}"
 WATCH_LUA="${REX_WATCH_LUA:-$HOME/.config/rex/watch.lua}"
 
 usage() {
-  echo "Usage: rex-watch <arm|disarm|status> [--coordinator <b0>] [--session <sid>] [--watch <b1>...] [--max-turns 20] [--ttl 8h] [--mode safe|overnight] [--debounce 15] [--reconcile 120] [--stall-sec 900] [--foreground] [--dry-run]" >&2
+  echo "Usage: rex-watch <arm|disarm|status> [--coordinator <b0>] [--session <sid>] [--watch <b1>...] [--exclude <b1|label|app>...] [--max-turns 20] [--ttl 8h] [--mode safe|overnight] [--debounce 15] [--reconcile 120] [--stall-sec 900] [--foreground] [--dry-run]" >&2
 }
 
 find_pids() {
@@ -22,24 +22,34 @@ need_val() { [ "$1" -ge 2 ] || { echo "rex-watch: $2 requires a value" >&2; exit
 CMD="$1"; shift
 case "$CMD" in -h|--help) usage; exit 0 ;; esac
 
-COORD="${REX_BLOCK:-}"; SID=""; ONLY=""; MODE="safe"; MAX_TURNS="20"; TTL="8h"
-DEBOUNCE="15"; RECONCILE="120"; STALL="900"; FG=0; DRY=0; IN_W=0
+COORD="${REX_BLOCK:-}"; SID=""; ONLY=""; EXCLUDE=""; MODE="safe"; MAX_TURNS="20"; TTL="8h"
+DEBOUNCE="15"; RECONCILE="120"; STALL="900"; FG=0; DRY=0; IN_LIST=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    --coordinator) need_val $# "$1"; COORD="$2"; IN_W=0; shift 2 ;;
-    --session) need_val $# "$1"; SID="$2"; IN_W=0; shift 2 ;;
-    --mode) need_val $# "$1"; MODE="$2"; IN_W=0; shift 2 ;;
-    --max-turns) need_val $# "$1"; MAX_TURNS="$2"; IN_W=0; shift 2 ;;
-    --ttl) need_val $# "$1"; TTL="$2"; IN_W=0; shift 2 ;;
-    --debounce) need_val $# "$1"; DEBOUNCE="$2"; IN_W=0; shift 2 ;;
-    --reconcile) need_val $# "$1"; RECONCILE="$2"; IN_W=0; shift 2 ;;
-    --stall-sec) need_val $# "$1"; STALL="$2"; IN_W=0; shift 2 ;;
-    --foreground) FG=1; IN_W=0; shift ;;
-    --dry-run) DRY=1; IN_W=0; shift ;;
-    --watch) IN_W=1; shift; [ $# -ge 1 ] || { echo "rex-watch: --watch needs block" >&2; exit 2; }; ONLY="${ONLY:+$ONLY,}$1"; shift ;;
+    --coordinator) need_val $# "$1"; COORD="$2"; IN_LIST=""; shift 2 ;;
+    --session) need_val $# "$1"; SID="$2"; IN_LIST=""; shift 2 ;;
+    --mode) need_val $# "$1"; MODE="$2"; IN_LIST=""; shift 2 ;;
+    --max-turns) need_val $# "$1"; MAX_TURNS="$2"; IN_LIST=""; shift 2 ;;
+    --ttl) need_val $# "$1"; TTL="$2"; IN_LIST=""; shift 2 ;;
+    --debounce) need_val $# "$1"; DEBOUNCE="$2"; IN_LIST=""; shift 2 ;;
+    --reconcile) need_val $# "$1"; RECONCILE="$2"; IN_LIST=""; shift 2 ;;
+    --stall-sec) need_val $# "$1"; STALL="$2"; IN_LIST=""; shift 2 ;;
+    --foreground) FG=1; IN_LIST=""; shift ;;
+    --dry-run) DRY=1; IN_LIST=""; shift ;;
+    --watch) IN_LIST="only"; shift; [ $# -ge 1 ] || { echo "rex-watch: --watch needs block" >&2; exit 2; }; ONLY="${ONLY:+$ONLY,}$1"; shift ;;
+    --exclude) IN_LIST="exclude"; shift; [ $# -ge 1 ] || { echo "rex-watch: --exclude needs block, label, or app" >&2; exit 2; }; EXCLUDE="${EXCLUDE:+$EXCLUDE,}$1"; shift ;;
     --*) echo "rex-watch: unknown $1" >&2; exit 2 ;;
-    *) [ "$IN_W" -eq 1 ] || { echo "rex-watch: unexpected $1" >&2; exit 2; }; ONLY="${ONLY:+$ONLY,}$1"; shift ;;
+    *)
+      if [ "$IN_LIST" = "only" ]; then
+        ONLY="${ONLY:+$ONLY,}$1"
+      elif [ "$IN_LIST" = "exclude" ]; then
+        EXCLUDE="${EXCLUDE:+$EXCLUDE,}$1"
+      else
+        echo "rex-watch: unexpected $1" >&2
+        exit 2
+      fi
+      shift ;;
   esac
 done
 
@@ -62,6 +72,7 @@ case "$CMD" in
     [ -n "$COORD" ] || { echo "rex-watch: --coordinator (or REX_BLOCK) required" >&2; exit 2; }
     set -- "$REX_BIN" do "$WATCH_LUA" -s "$SESSION_ID" "target=$COORD" "mode=$MODE" "max_turns=$MAX_TURNS" "debounce=$DEBOUNCE" "reconcile_sec=$RECONCILE" "stall_sec=$STALL"
     [ -n "$ONLY" ] && set -- "$@" "only=$ONLY"
+    [ -n "$EXCLUDE" ] && set -- "$@" "exclude=$EXCLUDE"
     set -- "$@" --for "$TTL"
     [ "$DRY" -eq 1 ] && { printf 'dry_run session=%s cmd=%s\n' "$SESSION_ID" "$*"; exit 0; }
     OLD="$(find_pids "$SESSION_ID")"; [ -n "$OLD" ] && kill -TERM $OLD 2>/dev/null || true

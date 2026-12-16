@@ -22,6 +22,7 @@ local only_set, unresolved_only = core.parse_only_arg(rex.args.only, initial_see
 for _, item in ipairs(unresolved_only) do
   rex.log("watch: could not resolve only target '" .. item .. "'")
 end
+local exclude_spec = core.parse_exclude_arg(rex.args.exclude, initial_seen)
 
 local target_id = core.resolve_block_id(target_arg, initial_seen) or target_arg
 if not tostring(target_id):find("^block:") then
@@ -41,6 +42,7 @@ local watcher = core.new_watcher({
   debounce_sec = debounce_sec,
   stall_threshold_sec = stall_sec,
   only = only_set,
+  exclude = exclude_spec,
 })
 local block_labels = {}
 
@@ -123,21 +125,25 @@ local function reconcile_all()
 
   local snapshot = {}
   for bid, blk in pairs(seen) do
-    if bid ~= target_id and blk.creator_name == "com.superlogical.terminal" and (not only_set or only_set[bid]) then
+    local lbl = label_for(bid)
+    if bid ~= target_id and blk.creator_name == "com.superlogical.terminal" and (not only_set or only_set[bid])
+      and not core.is_block_excluded(exclude_spec, bid, lbl, nil) then
       local ps = call_terminal(bid, "program_status", {})
       local root_rec, drain_rec = core.find_root_and_drain(ps and ps.records)
       local app = root_rec and (root_rec.effective_app or root_rec.app)
-      local capture_fp = nil
-      if (root_rec and root_rec.state == "working" and (only_set or core.is_agent_app(app))) or drain_rec then
-        capture_fp = capture_tail_fp(bid)
+      if not core.is_block_excluded(exclude_spec, bid, lbl, app) then
+        local capture_fp = nil
+        if (root_rec and root_rec.state == "working" and (only_set or core.is_agent_app(app))) or drain_rec then
+          capture_fp = capture_tail_fp(bid)
+        end
+        snapshot[#snapshot + 1] = {
+          block_id = bid,
+          label = lbl,
+          root_record = root_rec,
+          has_drain = (drain_rec ~= nil),
+          capture_fp = capture_fp,
+        }
       end
-      snapshot[#snapshot + 1] = {
-        block_id = bid,
-        label = label_for(bid),
-        root_record = root_rec,
-        has_drain = (drain_rec ~= nil),
-        capture_fp = capture_fp,
-      }
     end
   end
   run_actions(watcher:on_reconcile_snapshot(snapshot))
@@ -152,11 +158,15 @@ do
         local ps = call_terminal(bid, "program_status", {})
         local root_rec, drain_rec = core.find_root_and_drain(ps and ps.records)
         local app = root_rec and (root_rec.effective_app or root_rec.app)
+        local excluded = core.is_block_excluded(exclude_spec, bid, label_for(bid), app)
         local watched = (bid ~= target_id)
+          and (not excluded)
           and (not only_set or only_set[bid])
           and (only_set ~= nil or core.is_agent_app(app) or drain_rec ~= nil)
         local fp = (watched and ((root_rec and root_rec.state == "working") or drain_rec)) and capture_tail_fp(bid) or nil
-        watcher:baseline_block(bid, root_rec, fp)
+        if not excluded then
+          watcher:baseline_block(bid, root_rec, fp)
+        end
       end
     end
   end

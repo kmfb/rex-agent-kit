@@ -2,7 +2,7 @@
 
 Rex-native multi-tab AI Agent orchestration toolkit for [Superlogical Rex](https://www.superlogical.com/rex/). Built on Rex Server as the single source of truth—using standard **OSC 7501** (Program Status), **OSC 7577** (Program Resume), and Rex's embedded **Lua 5.1** runtime (`rex.on`, `rex.after`, `rex.every`, `rex.action`). Zero external dependencies, zero state JSON files, zero file locks, zero cross-process Language Server polling.
 
-## Architecture (Rex-Native v2.1)
+## Architecture (Rex-Native v2.2)
 
 ```mermaid
 flowchart LR
@@ -49,10 +49,11 @@ Ensure `~/.local/bin` is on your `PATH`, and optionally source `~/.config/rex/08
 ### Inspect & supervise session (`rex-watch` / `agent_status`)
 
 ```bash
-rex-watch arm --coordinator "$REX_BLOCK" --mode safe --max-turns 20 --ttl 8h --stall-sec 900
+rex-watch arm --coordinator "$REX_BLOCK" --exclude study plan:notes --mode safe --max-turns 20 --ttl 8h --stall-sec 900
 rex-watch status
 rex-watch disarm
 ```
+Pass `--exclude <block|label|app>` to watch session-wide while ignoring unrelated tabs so newly opened worker tabs wake automatically without restarting the watcher.
 
 ### Dispatch tasks safely (`agent_dispatch`)
 
